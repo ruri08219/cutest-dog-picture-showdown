@@ -3,7 +3,9 @@
 Writes the AI-generated cute dog picture (entry.png, shipped in this repo)
 to /output/entry.png and verifies it against the competition gate before
 finishing: a whole PNG, at most 1 MiB (1,048,576 bytes) and at most
-1024 by 1024 pixels.
+1024 by 1024 pixels. "Whole" is checked end-to-end by walking the PNG
+chunk chain from IHDR through to the IEND chunk, which must be the
+final 12 bytes with no trailing garbage.
 
 Standard library only: hashlib, pathlib, shutil, struct, sys.
 """
@@ -33,6 +35,37 @@ def png_dimensions(data: bytes) -> tuple:
     return width, height
 
 
+def verify_png_complete(data: bytes) -> None:
+    """Walk the PNG chunk chain from IHDR through IEND.
+
+    Proves the file is whole end-to-end: every chunk's length must stay
+    inside the file, the IEND chunk must be present as the final 12
+    bytes, and any trailing garbage after IEND is rejected.
+    """
+    offset = 8  # past the magic bytes
+    seen_iend = False
+    while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError("truncated chunk header")
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        chunk_type = data[offset + 4:offset + 8]
+        end = offset + 12 + length
+        if end > len(data):
+            raise ValueError(
+                f"truncated {chunk_type.decode('latin-1')} chunk")
+        if chunk_type == b"IEND":
+            if length != 0:
+                raise ValueError("IEND chunk must be empty")
+            if end != len(data):
+                raise ValueError("trailing garbage after IEND chunk")
+            seen_iend = True
+            offset = end
+            break
+        offset = end
+    if not seen_iend:
+        raise ValueError("missing IEND chunk: file is truncated")
+
+
 def main() -> int:
     if not SOURCE.is_file():
         print(f"missing source image: {SOURCE}", file=sys.stderr)
@@ -41,7 +74,12 @@ def main() -> int:
     if len(data) > MAX_BYTES:
         print(f"image too large: {len(data)} bytes > {MAX_BYTES}", file=sys.stderr)
         return 1
-    width, height = png_dimensions(data)
+    try:
+        width, height = png_dimensions(data)
+        verify_png_complete(data)
+    except ValueError as exc:
+        print(f"invalid PNG: {exc}", file=sys.stderr)
+        return 1
     if width > MAX_SIDE or height > MAX_SIDE:
         print(f"image too big: {width}x{height} > {MAX_SIDE}x{MAX_SIDE}",
               file=sys.stderr)
